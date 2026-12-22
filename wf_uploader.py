@@ -33,8 +33,19 @@ RESULT_FIELDS = [
     "document_folder_id", "filename", "local_size_bytes", "local_sha256",
     "document_id", "status", "error",
 ]
-MANUAL_FIELDS = ["timestamp", "airtable_record_id", "attachment_id", "project_id",
-                 "document_folder_id", "filename", "document_id", "reason"]
+REVIEW_FIELDS = ["airtable_record_id", "attachment_id", "project_id", "document_folder_id",
+                 "filename", "local_size_bytes", "document_id", "status", "action", "error",
+                 "timestamp"]
+# Statuses that need a person, and what to do about each. Written at the end of every run.
+ATTENTION = {
+    "NO_RECORD": "Record not in the extract: check the mapping CSV / re-export the table, then rerun.",
+    "FILE_MISSING": "Local file not found: re-download it into the source folder, then rerun.",
+    "UPLOAD_FAILED": "Fix the cause in 'error', then rerun (it is retried automatically).",
+    "DOC_CREATE_FAILED": "Fix the cause in 'error' (e.g. blank/invalid project or folder ID), then rerun.",
+    "MANUAL_UPLOAD": "Large file failed twice: upload it by hand in Workfront (folder ID above), do not rerun.",
+    "SIZE_CHECK_FAILED": "Document exists in Workfront (document_id) but its size is unverified: "
+                         "compare it to local_size_bytes, replace by hand if wrong. Reruns skip it.",
+}
 
 UPLOADED = "UPLOADED"
 SKIPPED_DONE = "SKIPPED_DONE"
@@ -59,7 +70,7 @@ class Config:
     mapping_path: Path
     attachments_dir: Path
     results_path: Path
-    manual_path: Path
+    review_path: Path  # end-of-run 'needs attention' report
     dry_run: bool = False
     concurrency: int = 1
     max_attempts: int = 3
@@ -249,19 +260,19 @@ class ResultsLog:
 
 
 def batch_paths(results_dir: Path, start: datetime | None = None, env: str = "") -> tuple[Path, Path]:
-    """results_<batch start>_<env>.csv and its manual-upload list."""
+    """results_<batch start>_<env>.csv and its end-of-run review report (.review.csv)."""
     stamp = (start or datetime.now()).strftime("%Y%m%d_%H%M%S") + (f"_{env}" if env else "")
-    return results_dir / f"results_{stamp}.csv", results_dir / f"results_{stamp}.manual.csv"
+    return results_dir / f"results_{stamp}.csv", results_dir / f"results_{stamp}.review.csv"
 
 
 def result_files(results_dir: Path, env: str = "") -> list[Path]:
-    """Results CSVs of one environment (oldest first), excluding manual-upload lists.
+    """Results CSVs of one environment (oldest first), excluding review reports.
 
     Scoped per environment so an UPLOADED in a sandbox never suppresses the real upload to prod.
     """
     suffix = f"_{env}.csv" if env else ".csv"
     return sorted(p for p in results_dir.glob("results_*.csv")
-                  if p.name.endswith(suffix) and not p.name.endswith(".manual.csv"))
+                  if p.name.endswith(suffix) and not p.name.endswith(".review.csv"))
 
 
 DONE_STATUSES = {UPLOADED, SIZE_CHECK_FAILED}  # a Workfront document exists for these
@@ -271,7 +282,7 @@ def load_done(paths) -> dict[str, str]:
     """attachment_id -> status for every attachment that already has a Workfront document.
 
     SIZE_CHECK_FAILED counts: the document exists (never deleted by this tool), so retrying
-    would create a duplicate. It stays on the manual list for a person to review.
+    would create a duplicate. It is also in the end-of-run review report.
     """
     if isinstance(paths, (str, Path)):
         paths = [paths]
@@ -442,7 +453,7 @@ class Job:
 
 
 def process(cfg: Config, client: WorkfrontClient, results: ResultsLog,
-            manual: ResultsLog, job: Job, path: Path) -> str:
+            job: Job, path: Path) -> str:
     att = job.att
     size = path.stat().st_size
     base = dict(airtable_record_id=att.record_id, attachment_id=att.attachment_id,
@@ -461,15 +472,11 @@ def process(cfg: Config, client: WorkfrontClient, results: ResultsLog,
             last[0] = now
             cfg.emit(type="progress", attachment_id=att.attachment_id, sent=sent, size=size)
 
-    def fail(status, err, sha="", doc_id="", to_manual=False):
+    def fail(status, err, sha="", doc_id=""):
         err = scrub(err, sk)
-        if large and status in (UPLOAD_FAILED, DOC_CREATE_FAILED) and not to_manual:
-            status, to_manual = MANUAL_UPLOAD, True
+        if large and status in (UPLOAD_FAILED, DOC_CREATE_FAILED):
+            status = MANUAL_UPLOAD
         results.append(**base, local_sha256=sha, document_id=doc_id, status=status, error=err)
-        if to_manual:
-            manual.append(airtable_record_id=att.record_id, attachment_id=att.attachment_id,
-                          project_id=job.project_id, document_folder_id=job.folder_id,
-                          filename=att.filename, document_id=doc_id, reason=f"{status}: {err}")
         log.error("%s %s (%s): %s", status, att.attachment_id, att.filename, err)
         return status
 
@@ -493,11 +500,11 @@ def process(cfg: Config, client: WorkfrontClient, results: ResultsLog,
         remote = with_retry(cfg, attempts, lambda: client.document_size(doc_id))
     except WFError as e:
         return fail(SIZE_CHECK_FAILED, f"document {doc_id} created but size read-back failed: {e}",
-                    sha, doc_id, to_manual=True)
+                    sha, doc_id)
     if remote != size:
         return fail(SIZE_CHECK_FAILED,
                     f"document {doc_id} created but Workfront size {remote} != local {size}",
-                    sha, doc_id, to_manual=True)
+                    sha, doc_id)
 
     results.append(**base, local_sha256=sha, document_id=doc_id, status=UPLOADED, error="")
     log.info("UPLOADED %s -> doc %s", att.attachment_id, doc_id)
@@ -538,6 +545,22 @@ def dry_run(cfg: Config, rows, index, done, print=print) -> int:
     return 1 if (blanks or missing or no_rec) else 0
 
 
+def write_review_report(cfg: Config) -> int:
+    """End-of-run CSV of every attachment from THIS batch that needs a person. Returns row count."""
+    rows = []
+    if cfg.results_path.exists():
+        with cfg.results_path.open(newline="", encoding="utf-8-sig") as f:
+            rows = [r for r in csv.DictReader(f) if r["status"] in ATTENTION]
+    rows.sort(key=lambda r: (list(ATTENTION).index(r["status"]), r["airtable_record_id"]))
+    with cfg.review_path.open("w", newline="", encoding="utf-8") as f:
+        wr = csv.DictWriter(f, fieldnames=REVIEW_FIELDS, extrasaction="ignore")
+        wr.writeheader()
+        for r in rows:
+            wr.writerow(dict(r, action=ATTENTION[r["status"]]))
+    cfg.emit(type="report", file=cfg.review_path.name, count=len(rows))
+    return len(rows)
+
+
 def run(cfg: Config, out=print) -> int:
     index = load_index(cfg.json_path)
     rows = load_mapping(cfg.mapping_path)
@@ -552,7 +575,6 @@ def run(cfg: Config, out=print) -> int:
         return dry_run(cfg, rows, index, done, out)
 
     results = ResultsLog(cfg.results_path, RESULT_FIELDS, cfg.on_event)
-    manual = ResultsLog(cfg.manual_path, MANUAL_FIELDS)
     client = WorkfrontClient(cfg)
     jobs: list[tuple[Job, Path]] = []
     seen: set[str] = set()
@@ -595,7 +617,7 @@ def run(cfg: Config, out=print) -> int:
         if cfg.stop is not None and cfg.stop.is_set():
             return "STOPPED"
         try:
-            return process(cfg, client, results, manual, job, p)
+            return process(cfg, client, results, job, p)
         except Exception as e:  # one bad file never stops the batch
             log.exception("unexpected error on %s", job.att.attachment_id)
             results.append(airtable_record_id=job.att.record_id, attachment_id=job.att.attachment_id,
@@ -607,7 +629,10 @@ def run(cfg: Config, out=print) -> int:
     with ThreadPoolExecutor(max_workers=max(1, cfg.concurrency)) as ex:
         for s in ex.map(work, jobs):
             tally(s)
-    results.close(); manual.close()
+    results.close()
+    n = write_review_report(cfg)
+    out(f"Review report: {n} file(s) need attention -> {cfg.review_path}" if n else
+        f"Review report: nothing needs attention -> {cfg.review_path}")
     out("Summary: " + (", ".join(f"{k}={v}" for k, v in sorted(counts.items())) or "nothing to do"))
     return 0 if not {UPLOAD_FAILED, DOC_CREATE_FAILED, MANUAL_UPLOAD, SIZE_CHECK_FAILED} & counts.keys() else 1
 
@@ -643,12 +668,12 @@ def parse_args(argv=None) -> Config:
             p.error(f"environment {a.env!r} still has placeholder host/key values in {a.config}")
     a.results_dir.mkdir(parents=True, exist_ok=True) if not a.dry_run else None
     name = env.name if env else ""
-    results_path, manual_path = batch_paths(a.results_dir, env=name)
+    results_path, review_path = batch_paths(a.results_dir, env=name)
     return Config(
         host=env.host if env else "", api_version=env.api_version if env else "v21.0",
         api_key=env.api_key if env else "", environment=name, json_path=a.json,
         mapping_path=a.mapping, attachments_dir=a.attachments_dir, results_path=results_path,
-        manual_path=manual_path, done_paths=result_files(a.results_dir, name), dry_run=a.dry_run,
+        review_path=review_path, done_paths=result_files(a.results_dir, name), dry_run=a.dry_run,
         concurrency=a.concurrency, max_attempts=a.max_attempts,
         large_bytes=int(a.large_gb * 1024**3))
 

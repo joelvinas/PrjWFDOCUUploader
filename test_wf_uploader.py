@@ -49,7 +49,7 @@ def env(tmp_path, monkeypatch):
                                     "rec1,P1,F1\nrecZ,P2,F2\n")
     cfg = w.Config(host="h", api_version="15.0", api_key="SECRET", json_path=tmp_path / "x.json",
                    mapping_path=tmp_path / "m.csv", attachments_dir=att,
-                   results_path=tmp_path / "r.csv", manual_path=tmp_path / "man.csv")
+                   results_path=tmp_path / "r.csv", review_path=tmp_path / "man.csv")
     client = FakeClient()
     monkeypatch.setattr(w, "WorkfrontClient", lambda c: client)
     return cfg, client
@@ -67,6 +67,10 @@ def test_upload_and_idempotent_rerun(env):
     # duplicate names are both created, with the original filename, in the right folder
     assert sorted(v[0] for v in client.docs.values()) == ["Report.pdf", "Report.pdf"]
     assert all(v[2:] == ("P1", "F1") for v in client.docs.values())
+    rep = rows(cfg.review_path)
+    assert [(x["status"], x["attachment_id"] or x["airtable_record_id"]) for x in rep] == [
+        ("NO_RECORD", "recZ"), ("FILE_MISSING", "attC")]
+    assert all(x["action"] for x in rep)
     w.run(cfg)
     assert len(client.docs) == 2
     assert sum(r["status"] == "SKIPPED_DONE" for r in rows(cfg.results_path)) == 2
@@ -79,7 +83,9 @@ def test_size_mismatch_is_distinct_and_not_retried(env):
     r = [x for x in rows(cfg.results_path) if x["attachment_id"] in ("attA", "attB")]
     assert {x["status"] for x in r} == {"SIZE_CHECK_FAILED"}
     assert all(x["document_id"] for x in r)          # document kept and referenced
-    assert len(rows(cfg.manual_path)) == 2
+    rep = rows(cfg.review_path)
+    sc = [x for x in rep if x["status"] == "SIZE_CHECK_FAILED"]
+    assert len(sc) == 2 and all(x["document_id"] and "size" in x["action"] for x in sc)
     assert set(w.load_done(cfg.results_path)) == {"attA", "attB"}
     w.run(cfg)                                       # rerun must not create duplicates
     assert len(client.docs) == 2
@@ -93,7 +99,7 @@ def test_wrapped_extract_with_header(tmp_path, capsys):
     assert w.load_index(j)["r"][0].filename == "a.b.pdf"
     assert w.read_header(j)["complete"] is False
     cfg = w.Config(host="", api_version="v21.0", api_key="", json_path=j, mapping_path=tmp_path / "m.csv",
-                   attachments_dir=tmp_path, results_path=tmp_path / "r.csv", manual_path=tmp_path / "x.csv",
+                   attachments_dir=tmp_path, results_path=tmp_path / "r.csv", review_path=tmp_path / "x.csv",
                    dry_run=True)
     (tmp_path / "m.csv").write_text("r,P,F\n")
     w.run(cfg)
@@ -162,7 +168,7 @@ def test_web_batch_and_download(env, monkeypatch, tmp_path):
         time.sleep(0.1)
     assert s["counts"]["UPLOADED"] == 2 and s["results_file"].startswith("results_")
     assert "SECRET" not in json.dumps(s)
-    name = next(f["name"] for f in app.files() if not f["manual"])
+    name = next(f["name"] for f in app.files() if not f["review"])
     assert b"UPLOADED" in get("/api/download?file=" + name)
     with pytest.raises(urllib.error.HTTPError):  # path traversal / arbitrary files refused
         get("/api/download?file=../../x.csv")
@@ -223,7 +229,7 @@ def test_check_key_request_and_responses():
     def client(key):
         return w.WorkfrontClient(w.Config(
             host=f"http://127.0.0.1:{srv.server_port}", api_version="v21.0", api_key=key,
-            json_path=None, mapping_path=None, attachments_dir=None, results_path=None, manual_path=None))
+            json_path=None, mapping_path=None, attachments_dir=None, results_path=None, review_path=None))
 
     assert client("GOOD").check_key() == "user u1"
     assert seen[0] == ("/attask/api/v21.0/user/search?ID=$$USER.ID&fields=ID", "GOOD")

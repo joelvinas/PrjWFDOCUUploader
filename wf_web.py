@@ -22,7 +22,7 @@ from urllib.parse import parse_qs, urlparse
 import wf_uploader as w
 
 MAX_BODY = 512 * 1024 * 1024  # mapping/JSON extracts only; the big files are read from disk
-SAFE_NAME = re.compile(r"^results_\d{8}_\d{6}(_[A-Za-z0-9-]+)?(\.manual)?\.csv$")
+SAFE_NAME = re.compile(r"^results_\d{8}_\d{6}(_[A-Za-z0-9-]+)?(\.review)?\.csv$")
 
 
 class Batch:
@@ -39,6 +39,7 @@ class Batch:
         self.stop = threading.Event()
         cfg.stop, cfg.on_event = self.stop, self.on_event
         self.error = ""
+        self.review_file, self.review_count = "", None
 
     def on_event(self, ev: dict):
         with self.lock:
@@ -49,6 +50,8 @@ class Batch:
             elif t == "progress":
                 if aid in self.active:
                     self.active[aid]["sent"] = ev["sent"]
+            elif t == "report":
+                self.review_file, self.review_count = ev["file"], ev["count"]
             elif t == "row":
                 self.active.pop(aid, None)
                 st = ev.get("status", "")
@@ -75,6 +78,7 @@ class Batch:
             return {"state": self.state, "dry_run": self.dry, "error": self.error,
                     "started": self.started.isoformat(timespec="seconds"),
                     "environment": self.cfg.environment,
+                    "review_file": self.review_file, "review_count": self.review_count,
                     "results_file": self.cfg.results_path.name if not self.dry else "",
                     "counts": dict(self.counts), "active": list(self.active.values()),
                     "events": self.events[since:], "next": len(self.events)}
@@ -102,7 +106,7 @@ class App:
             raise ValueError(f"environment {name!r} still has placeholder values in {self.config_path}")
         return w.Config(host=env.host, api_version=env.api_version, api_key=env.api_key,
                         environment=env.name, json_path=Path(), mapping_path=Path(),
-                        attachments_dir=Path(), results_path=Path(), manual_path=Path())
+                        attachments_dir=Path(), results_path=Path(), review_path=Path())
 
     def verify(self, name: str) -> dict:
         cfg = self._env_cfg(name)
@@ -138,7 +142,7 @@ class App:
             cfg = w.Config(
                 host=ec.host, api_version=ec.api_version, api_key=ec.api_key, environment=envname,
                 json_path=inputs / "extract.json", mapping_path=inputs / "mapping.csv",
-                attachments_dir=src, results_path=res, manual_path=man, dry_run=dry,
+                attachments_dir=src, results_path=res, review_path=man, dry_run=dry,
                 concurrency=max(1, min(5, int(d.get("concurrency") or 1))),
                 done_paths=w.result_files(self.results_dir, envname))
             b = Batch(cfg, dry)
@@ -151,7 +155,7 @@ class App:
         for p in sorted(self.results_dir.glob("results_*.csv"), reverse=True):
             if SAFE_NAME.match(p.name):
                 out.append({"name": p.name, "bytes": p.stat().st_size,
-                            "manual": p.name.endswith(".manual.csv")})
+                            "review": p.name.endswith(".review.csv")})
         return out
 
     def read_rows(self, name: str) -> list[dict]:
@@ -285,6 +289,7 @@ pre{margin:0;white-space:pre-wrap;font-size:12.5px}.err{color:var(--bad)}.mute{c
 <section class="card"><h2>2. Live monitor <span id="state" class="pill">idle</span></h2>
 <div class="counts" id="counts"></div>
 <div class="row mute" id="runinfo"></div>
+<div id="review" style="margin-top:8px"></div>
 <h2 style="margin-top:14px">In flight</h2>
 <table><thead><tr><th>Attachment</th><th>File</th><th>Progress</th><th>Size</th></tr></thead><tbody id="active"></tbody></table>
 <pre id="report" style="margin-top:12px"></pre>
@@ -296,7 +301,7 @@ pre{margin:0;white-space:pre-wrap;font-size:12.5px}.err{color:var(--bad)}.mute{c
 <div class="row" style="margin-top:0">
  <select id="files" style="max-width:340px"></select>
  <select id="filter" style="max-width:200px"><option value="">All statuses</option></select>
- <button class="sec" id="dl">Download selected</button><button class="sec" id="dlm">Download manual-upload list</button>
+ <button class="sec" id="dl">Download selected</button><button class="sec" id="dlm">Download review report</button>
  <button class="sec" id="refresh">Refresh</button></div>
 <div class="scroll" style="margin-top:10px"><table><thead id="rh"></thead><tbody id="rb"></tbody></table></div>
 <p class="mute">Each batch is also saved on disk as <code>results_&lt;batch start&gt;.csv</code> in the results folder. Downloads here are independent of a running batch.</p>
@@ -344,6 +349,7 @@ async function tick(){
   $('state').textContent=s.state.replace(/_/g,' ');$('state').className='pill '+(running?'':(s.state==='done'?'UPLOADED':'UPLOAD_FAILED'));
   $('go').disabled=running;$('stop').disabled=!running;
   $('runinfo').textContent=`Environment ${s.environment} · batch started ${s.started}`+(s.results_file?` · writing ${s.results_file}`:' · dry run')+(s.error?` · ${s.error}`:'');
+  if(s.review_file)$('review').innerHTML=(s.review_count?`<b class="err">${s.review_count} file(s) need attention.</b> `:'<b style="color:var(--ok)">Nothing needs attention.</b> ')+`<a href="/api/download?file=${encodeURIComponent(s.review_file)}">Download review report (${esc(s.review_file)})</a>`;else $('review').innerHTML='';
   $('counts').innerHTML=Object.entries(s.counts).map(([k,v])=>pill(k)+' '+v).join('&nbsp;&nbsp;');
   $('active').innerHTML=s.active.map(a=>{const p=a.size?Math.min(100,100*a.sent/a.size):0;
     return `<tr><td>${esc(a.attachment_id)}</td><td>${esc(a.filename)}</td><td><div class="bar"><i style="width:${p}%"></i></div></td><td>${fmt(a.sent)} / ${fmt(a.size)}</td></tr>`}).join('')||'<tr><td colspan="4" class="mute">Nothing in flight</td></tr>';
@@ -356,7 +362,7 @@ async function tick(){
 }
 async function loadFiles(selectNewest){
   const fs=await api('/api/files');const cur=$('files').value;
-  $('files').innerHTML=fs.filter(f=>!f.manual).map(f=>`<option value="${esc(f.name)}">${esc(f.name)} (${fmt(f.bytes)})</option>`).join('');
+  $('files').innerHTML=fs.filter(f=>!f.review).map(f=>`<option value="${esc(f.name)}">${esc(f.name)} (${fmt(f.bytes)})</option>`).join('');
   if(!selectNewest&&cur)$('files').value=cur;
   await loadRows();
 }
@@ -372,7 +378,7 @@ async function loadRows(){
 }
 $('files').onchange=loadRows;$('filter').onchange=loadRows;$('refresh').onclick=()=>loadFiles(false);
 $('dl').onclick=()=>{if($('files').value)location='/api/download?file='+encodeURIComponent($('files').value)};
-$('dlm').onclick=()=>{const f=$('files').value;if(f)location='/api/download?file='+encodeURIComponent(f.replace('.csv','.manual.csv'))};
+$('dlm').onclick=()=>{const f=$('files').value;if(f)location='/api/download?file='+encodeURIComponent(f.replace('.csv','.review.csv'))};
 loadEnvs();loadFiles(true);tick().then(()=>{if(since>0||$('state').textContent==='running')startPoll()});
 </script></body></html>
 """
