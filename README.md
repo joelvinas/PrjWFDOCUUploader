@@ -37,6 +37,7 @@ Every real run finishes by writing `results_<start>_<env>.review.csv`: one row p
 Tests: `pip install pytest && pytest`.
 
 ## Web front-end
+Windows: double-click `start.bat` (or `start.bat 9000` for another port). First run it creates `.venv`, installs requirements and creates `config.json` from the example for you to edit; later runs just start the server and open the browser.
 ```
 python wf_web.py            # http://127.0.0.1:8765 (localhost only; --port, --results-dir, --no-browser)
 ```
