@@ -11,6 +11,13 @@ class FakeClient:
     def __init__(self, fail_create=False, size_delta=0):
         self.docs, self.fail_create, self.size_delta, self.n = {}, fail_create, size_delta, 0
 
+    bad_key = False
+
+    def check_key(self):
+        if self.bad_key:
+            raise w.WFError("API key rejected by h (HTTP 401)")
+        return "Tester"
+
     def upload(self, path, filename, progress=None):
         data = path.read_bytes()
         return f"h{len(data)}", hashlib.sha256(data).hexdigest()
@@ -100,7 +107,11 @@ def test_web_batch_and_download(env, monkeypatch, tmp_path):
     from http.server import ThreadingHTTPServer
     import wf_web
     cfg, client = env
-    app = wf_web.App(tmp_path / "res")
+    conf = tmp_path / "config.json"
+    conf.write_text(json.dumps({"environments": {
+        "sb01": {"host": "https://acme.example.com", "api_version": "v21.0", "api_key": "SECRET"},
+        "prod": {"host": "https://mycompany.my.adobe.com", "api_key": "YOUR_PROD_API_KEY"}}}))
+    app = wf_web.App(tmp_path / "res", conf)
     srv = ThreadingHTTPServer(("127.0.0.1", 0), wf_web.make_handler(app))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{srv.server_port}"
@@ -114,7 +125,7 @@ def test_web_batch_and_download(env, monkeypatch, tmp_path):
         return urllib.request.urlopen(base + path).read()
 
     body = dict(source_dir=str(cfg.attachments_dir), mapping_text=cfg.mapping_path.read_text(),
-                json_text=cfg.json_path.read_text(), host="https://x", api_key="SECRET")
+                json_text=cfg.json_path.read_text(), environment="sb01")
     post("/api/start", dict(body, dry_run=True))
     for _ in range(50):
         s = json.loads(get("/api/status?since=0"))
@@ -136,4 +147,34 @@ def test_web_batch_and_download(env, monkeypatch, tmp_path):
     assert b"UPLOADED" in get("/api/download?file=" + name)
     with pytest.raises(urllib.error.HTTPError):  # path traversal / arbitrary files refused
         get("/api/download?file=../../x.csv")
+    assert "_sb01.csv" in name
+    envs = json.loads(get("/api/environments"))
+    assert [(e["name"], e["configured"]) for e in envs] == [("sb01", True), ("prod", False)]
+    assert "SECRET" not in json.dumps(envs) and envs[0]["api_version"] == "v21.0"
+    assert post("/api/verify", {"environment": "sb01"})["user"] == "Tester"
+    # unconfigured env and bad key both block a real push
+    with pytest.raises(urllib.error.HTTPError):
+        post("/api/start", dict(body, environment="prod"))
+    client.bad_key = True
+    with pytest.raises(urllib.error.HTTPError) as ei:
+        post("/api/start", body)
+    assert b"rejected" in ei.value.read()
     srv.shutdown()
+
+
+def test_done_is_scoped_per_environment(tmp_path):
+    a, _ = w.batch_paths(tmp_path, env="sb01")
+    b, _ = w.batch_paths(tmp_path, env="prod")
+    a.write_text("attachment_id,status\nattA,UPLOADED\n")
+    b.write_text("attachment_id,status\n")
+    assert w.load_done(w.result_files(tmp_path, "sb01")) == {"attA"}
+    assert w.load_done(w.result_files(tmp_path, "prod")) == set()
+
+
+def test_load_environments(tmp_path):
+    p = tmp_path / "c.json"
+    p.write_text(json.dumps({"environments": {"sb02": {"host": "https://a.b/", "api_key": "k"}}}))
+    e = w.load_environments(p)["sb02"]
+    assert (e.host, e.api_version, e.configured) == ("https://a.b", "v21.0", True)
+    with pytest.raises(ValueError):
+        w.load_environments(tmp_path / "missing.json")

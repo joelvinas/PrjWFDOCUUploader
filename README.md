@@ -5,12 +5,15 @@ Standalone; no dependency on the migrator or its database.
 
 ```
 pip install -r requirements.txt
-set WF_API_KEY=...            # env var only, never a CLI arg, never logged
-python wf_uploader.py --host https://acme.my.workfront.com --json extract.json ^
-  --mapping map.csv --attachments-dir D:\attachments --results-dir results --dry-run
+copy config.example.json config.json     # then edit: host, api_version, api_key per environment
+python wf_uploader.py --env sb01 --json extract.json --mapping map.csv ^
+  --attachments-dir D:\attachments --results-dir results --dry-run
 ```
-Drop `--dry-run` to upload. Options: `--concurrency 1-5` (default 1), `--api-version` (default 15.0),
+Drop `--dry-run` to upload (`--env` is then required; the API key is checked first and the run aborts if it is rejected). Options: `--config` (default `config.json`), `--concurrency 1-5` (default 1),
 `--max-attempts` (default 3), `--large-gb` (default 1), `--results-dir` (default `results`).
+
+## Configuration (`config.json`)
+Copy [config.example.json](config.example.json) to `config.json` (git-ignored; it holds secrets). It defines `prod`, `preview`, `sb01` and `sb02`, each with `host` (e.g. `https://mycompany.my.adobe.com`), `api_version` (default `v21.0`) and `api_key`. Environments that still hold the placeholder values show as "not configured" and can't be used. The file is re-read on every request, so edits apply without restarting the web server. Result files are named `results_<start>_<env>.csv` and the skip-if-`UPLOADED` check only looks at files of the *same environment*, so a sandbox test never blocks the real upload.
 
 ## Behaviour
 - Mapping CSV: `airtable_record_id,project_id,document_folder_id` (header optional).
@@ -34,8 +37,8 @@ Tests: `pip install pytest && pytest`.
 ```
 python wf_web.py            # http://127.0.0.1:8765 (localhost only; --port, --results-dir, --no-browser)
 ```
-1. **Setup**: source directory path, upload the mapping CSV and Airtable JSON, host / API version / API key, concurrency, dry-run toggle.
+1. **Setup**: source directory path, upload the mapping CSV and Airtable JSON, environment dropdown (from `config.json`; host and version shown, keys never sent to the browser), "Check API key" button, concurrency, dry-run toggle. A real run re-checks the key automatically and refuses to start if it's rejected.
 2. **Live monitor**: status counts, per-file upload progress bars, finished rows streamed as they are written, dry-run report. "Stop" lets in-flight files finish and starts no new ones.
 3. **Results**: browse any batch's CSV (filter by status) and download it, or its manual-upload list, at any time, including while a batch runs.
 
-The API key lives in memory for the batch only and is never written to disk, logs or API responses. Submitted inputs are copied to `results/inputs_<batch start>/` for audit. Dry runs write no results file.
+API keys stay on the server: never in logs, API responses or results files. Submitted inputs are copied to `results/inputs_<batch start>/` for audit. Dry runs write no results file.

@@ -13,6 +13,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sys
 import threading
 import time
@@ -65,6 +66,7 @@ class Config:
     backoff_base: float = 2.0
     timeout: tuple = (30, 3600)
     done_paths: list = field(default_factory=list)  # result files consulted for UPLOADED IDs
+    environment: str = ""
     on_event: object = None   # callable(dict) for live monitoring (row / start / progress)
     stop: object = None       # threading.Event; set to stop after in-flight files
 
@@ -92,6 +94,44 @@ class RedactFilter(logging.Filter):
 def scrub(text: object, secret: str) -> str:
     s = str(text)
     return s.replace(secret, "***") if secret else s
+
+
+# --------------------------------------------------------------------------- environments
+ENV_NAME = re.compile(r"^[A-Za-z0-9-]+$")
+PLACEHOLDER_KEY = re.compile(r"^\s*$|YOUR|CHANGE|<.*>", re.I)
+
+
+@dataclass
+class Environment:
+    name: str
+    host: str
+    api_version: str
+    api_key: str
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.host and self.api_key and not PLACEHOLDER_KEY.search(self.api_key)
+                    and "mycompany" not in self.host)
+
+
+def load_environments(path: Path) -> dict[str, Environment]:
+    """Read config.json: {"environments": {"prod": {"host", "api_version", "api_key"}, ...}}."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        raise ValueError(f"{path} not found; copy config.example.json to config.json and edit it")
+    except json.JSONDecodeError as e:
+        raise ValueError(f"{path} is not valid JSON: {e}")
+    envs = {}
+    for name, e in (data.get("environments") or {}).items():
+        if not ENV_NAME.match(name):
+            raise ValueError(f"environment name {name!r}: use letters, digits and '-' only")
+        envs[name] = Environment(name, str(e.get("host", "")).strip().rstrip("/"),
+                                 str(e.get("api_version") or "v21.0").strip(),
+                                 str(e.get("api_key", "")).strip())
+    if not envs:
+        raise ValueError(f"{path} defines no environments")
+    return envs
 
 
 # --------------------------------------------------------------------------- inputs
@@ -198,15 +238,20 @@ class ResultsLog:
         self.f.close()
 
 
-def batch_paths(results_dir: Path, start: datetime | None = None) -> tuple[Path, Path]:
-    """results_<batch start>.csv and its manual-upload list."""
-    stamp = (start or datetime.now()).strftime("%Y%m%d_%H%M%S")
+def batch_paths(results_dir: Path, start: datetime | None = None, env: str = "") -> tuple[Path, Path]:
+    """results_<batch start>_<env>.csv and its manual-upload list."""
+    stamp = (start or datetime.now()).strftime("%Y%m%d_%H%M%S") + (f"_{env}" if env else "")
     return results_dir / f"results_{stamp}.csv", results_dir / f"results_{stamp}.manual.csv"
 
 
-def result_files(results_dir: Path) -> list[Path]:
-    """Every batch results CSV (oldest first), excluding manual-upload lists."""
-    return sorted(p for p in results_dir.glob("results_*.csv") if not p.name.endswith(".manual.csv"))
+def result_files(results_dir: Path, env: str = "") -> list[Path]:
+    """Results CSVs of one environment (oldest first), excluding manual-upload lists.
+
+    Scoped per environment so an UPLOADED in a sandbox never suppresses the real upload to prod.
+    """
+    suffix = f"_{env}.csv" if env else ".csv"
+    return sorted(p for p in results_dir.glob("results_*.csv")
+                  if p.name.endswith(suffix) and not p.name.endswith(".manual.csv"))
 
 
 def load_done(paths) -> set[str]:
@@ -269,6 +314,26 @@ class WorkfrontClient:
             msg = (body.get("error") or {}).get("message", "") if isinstance(body, dict) else ""
             raise WFError(f"HTTP {r.status_code}: {msg}"[:500])
         return body
+
+    def check_key(self) -> str:
+        """Cheap authenticated read; raises WFError with a plain-English reason."""
+        try:
+            r = self.s.get(f"{self.cfg.base}/user", params={"fields": "ID,name", "$$LIMIT": 1},
+                           timeout=(10, 20))
+        except requests.RequestException as e:
+            raise WFError(f"cannot reach {self.cfg.host}: {type(e).__name__}")
+        if r.status_code in (401, 403):
+            raise WFError(f"API key rejected by {self.cfg.host} (HTTP {r.status_code})")
+        try:
+            body = r.json()
+        except ValueError:
+            raise WFError(f"{self.cfg.host} did not return API JSON (HTTP {r.status_code}); "
+                          "check host and API version")
+        if r.status_code >= 400 or "error" in body:
+            msg = (body.get("error") or {}).get("message", f"HTTP {r.status_code}")
+            raise WFError(f"API key check failed: {msg}"[:300])
+        rows = body.get("data") or []
+        return rows[0].get("name", "") if rows else "ok"
 
     def upload(self, path: Path, filename: str, progress=None) -> tuple[str, str]:
         """Stream the file as multipart/form-data. Returns (handle, sha256 of bytes sent)."""
@@ -521,8 +586,9 @@ def run(cfg: Config, out=print) -> int:
 
 def parse_args(argv=None) -> Config:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--host", default=os.environ.get("WF_HOST"), help="e.g. https://acme.my.workfront.com")
-    p.add_argument("--api-version", default=os.environ.get("WF_API_VERSION", "15.0"))
+    p.add_argument("--config", type=Path, default=Path("config.json"),
+                   help="environments file (see config.example.json)")
+    p.add_argument("--env", help="environment name from the config, e.g. sb01 (required unless --dry-run)")
     p.add_argument("--json", required=True, type=Path, help="Airtable extract JSON")
     p.add_argument("--mapping", required=True, type=Path, help="record_id,project_id,folder_id CSV")
     p.add_argument("--attachments-dir", required=True, type=Path)
@@ -535,15 +601,26 @@ def parse_args(argv=None) -> Config:
     p.add_argument("--large-gb", type=float, default=1.0,
                    help="files this big or bigger get 2 attempts, then MANUAL_UPLOAD")
     a = p.parse_args(argv)
-    key = os.environ.get("WF_API_KEY", "")  # env only: never on the command line
-    if not a.dry_run and (not a.host or not key):
-        p.error("--host (or WF_HOST) and the WF_API_KEY environment variable are required")
+    env = None
+    if a.env or not a.dry_run:
+        if not a.env:
+            p.error("--env is required for a real upload")
+        try:
+            env = load_environments(a.config).get(a.env)
+        except ValueError as e:
+            p.error(str(e))
+        if env is None:
+            p.error(f"environment {a.env!r} is not in {a.config}")
+        if not env.configured:
+            p.error(f"environment {a.env!r} still has placeholder host/key values in {a.config}")
     a.results_dir.mkdir(parents=True, exist_ok=True) if not a.dry_run else None
-    results_path, manual_path = batch_paths(a.results_dir)
+    name = env.name if env else ""
+    results_path, manual_path = batch_paths(a.results_dir, env=name)
     return Config(
-        host=a.host or "", api_version=a.api_version, api_key=key, json_path=a.json,
+        host=env.host if env else "", api_version=env.api_version if env else "v21.0",
+        api_key=env.api_key if env else "", environment=name, json_path=a.json,
         mapping_path=a.mapping, attachments_dir=a.attachments_dir, results_path=results_path,
-        manual_path=manual_path, done_paths=result_files(a.results_dir), dry_run=a.dry_run,
+        manual_path=manual_path, done_paths=result_files(a.results_dir, name), dry_run=a.dry_run,
         concurrency=a.concurrency, max_attempts=a.max_attempts,
         large_bytes=int(a.large_gb * 1024**3))
 
@@ -554,6 +631,13 @@ def main(argv=None) -> int:
     for h in logging.getLogger().handlers:
         h.addFilter(RedactFilter(cfg.api_key))
     logging.getLogger("urllib3").setLevel(logging.WARNING)
+    if not cfg.dry_run:
+        try:
+            who = WorkfrontClient(cfg).check_key()
+        except WFError as e:
+            print(f"Key check failed for {cfg.environment}: {scrub(e, cfg.api_key)}", file=sys.stderr)
+            return 2
+        log.info("API key valid for %s (%s)", cfg.environment, who)
     return run(cfg)
 
 

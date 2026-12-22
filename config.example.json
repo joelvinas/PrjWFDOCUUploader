@@ -1,0 +1,16 @@
+{
+  "_readme": [
+    "Copy this file to config.json (which is git-ignored) and fill in your own values.",
+    "Each environment needs: host (no trailing path), api_version, api_key.",
+    "Generate an API key in EACH environment (keys are not shared between prod, preview and the sandboxes).",
+    "Environments still holding the placeholder values below show as 'not configured' and cannot be used.",
+    "Environment names may use letters, digits and '-' only; they appear in the results file names.",
+    "Start with sb01 or sb02 and one test file before touching prod."
+  ],
+  "environments": {
+    "prod":    { "host": "https://mycompany.my.adobe.com",         "api_version": "v21.0", "api_key": "YOUR_PROD_API_KEY" },
+    "preview": { "host": "https://mycompany-preview.my.adobe.com", "api_version": "v21.0", "api_key": "YOUR_PREVIEW_API_KEY" },
+    "sb01":    { "host": "https://mycompany-sb01.my.adobe.com",    "api_version": "v21.0", "api_key": "YOUR_SB01_API_KEY" },
+    "sb02":    { "host": "https://mycompany-sb02.my.adobe.com",    "api_version": "v21.0", "api_key": "YOUR_SB02_API_KEY" }
+  }
+}

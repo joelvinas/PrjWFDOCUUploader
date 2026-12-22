@@ -22,7 +22,7 @@ from urllib.parse import parse_qs, urlparse
 import wf_uploader as w
 
 MAX_BODY = 512 * 1024 * 1024  # mapping/JSON extracts only; the big files are read from disk
-SAFE_NAME = re.compile(r"^results_\d{8}_\d{6}(\.manual)?\.csv$")
+SAFE_NAME = re.compile(r"^results_\d{8}_\d{6}(_[A-Za-z0-9-]+)?(\.manual)?\.csv$")
 
 
 class Batch:
@@ -74,16 +74,43 @@ class Batch:
         with self.lock:
             return {"state": self.state, "dry_run": self.dry, "error": self.error,
                     "started": self.started.isoformat(timespec="seconds"),
+                    "environment": self.cfg.environment,
                     "results_file": self.cfg.results_path.name if not self.dry else "",
                     "counts": dict(self.counts), "active": list(self.active.values()),
                     "events": self.events[since:], "next": len(self.events)}
 
 
 class App:
-    def __init__(self, results_dir: Path):
-        self.results_dir = results_dir
+    def __init__(self, results_dir: Path, config_path: Path = Path("config.json")):
+        self.results_dir, self.config_path = results_dir, config_path
         self.batch: Batch | None = None
         self.lock = threading.Lock()
+
+    def environments(self) -> dict[str, w.Environment]:
+        return w.load_environments(self.config_path)  # re-read each time: edits apply without restart
+
+    def env_list(self) -> list[dict]:
+        """Names and hosts only; keys never leave the server."""
+        return [{"name": e.name, "host": e.host, "api_version": e.api_version,
+                 "configured": e.configured} for e in self.environments().values()]
+
+    def _env_cfg(self, name: str) -> w.Config:
+        env = self.environments().get(name)
+        if env is None:
+            raise ValueError(f"unknown environment {name!r}")
+        if not env.configured:
+            raise ValueError(f"environment {name!r} still has placeholder values in {self.config_path}")
+        return w.Config(host=env.host, api_version=env.api_version, api_key=env.api_key,
+                        environment=env.name, json_path=Path(), mapping_path=Path(),
+                        attachments_dir=Path(), results_path=Path(), manual_path=Path())
+
+    def verify(self, name: str) -> dict:
+        cfg = self._env_cfg(name)
+        try:
+            who = w.WorkfrontClient(cfg).check_key()
+        except w.WFError as e:
+            raise ValueError(w.scrub(e, cfg.api_key))
+        return {"ok": True, "environment": name, "host": cfg.host, "user": who}
 
     def start(self, d: dict) -> Batch:
         with self.lock:
@@ -95,22 +122,25 @@ class App:
                 raise ValueError(f"source directory not found: {src}")
             if not d.get("mapping_text") or not d.get("json_text"):
                 raise ValueError("upload both the mapping CSV and the Airtable JSON")
-            host, key = str(d.get("host", "")).strip(), str(d.get("api_key", "")).strip()
-            if not dry and (not host or not key):
-                raise ValueError("host and API key are required for a real upload")
+            envname = str(d.get("environment", "")).strip()
+            if not envname:
+                raise ValueError("choose an environment")
+            ec = self._env_cfg(envname)
+            if not dry:
+                self.verify(envname)  # fail fast on a bad key/host before anything is pushed
             self.results_dir.mkdir(parents=True, exist_ok=True)
             started = datetime.now()
-            res, man = w.batch_paths(self.results_dir, started)
+            res, man = w.batch_paths(self.results_dir, started, envname)
             inputs = self.results_dir / f"inputs_{res.stem.removeprefix('results_')}"
             inputs.mkdir(exist_ok=True)  # audit copy of what was submitted (no secrets)
             (inputs / "mapping.csv").write_text(d["mapping_text"], encoding="utf-8")
             (inputs / "extract.json").write_text(d["json_text"], encoding="utf-8")
             cfg = w.Config(
-                host=host, api_version=str(d.get("api_version") or "15.0"), api_key=key,
+                host=ec.host, api_version=ec.api_version, api_key=ec.api_key, environment=envname,
                 json_path=inputs / "extract.json", mapping_path=inputs / "mapping.csv",
                 attachments_dir=src, results_path=res, manual_path=man, dry_run=dry,
                 concurrency=max(1, min(5, int(d.get("concurrency") or 1))),
-                done_paths=w.result_files(self.results_dir))
+                done_paths=w.result_files(self.results_dir, envname))
             b = Batch(cfg, dry)
             self.batch = b
             threading.Thread(target=b.run, daemon=True).start()
@@ -167,6 +197,8 @@ def make_handler(app: App):
                     b = app.batch
                     since = int(q.get("since", ["0"])[0])
                     return self._send(200, b.snapshot(since) if b else {"state": "idle"})
+                if u.path == "/api/environments":
+                    return self._send(200, app.env_list())
                 if u.path == "/api/files":
                     return self._send(200, app.files())
                 if u.path == "/api/rows":
@@ -194,6 +226,8 @@ def make_handler(app: App):
                 if self.path == "/api/start":
                     app.start(data)
                     return self._send(200, {"ok": True})
+                if self.path == "/api/verify":
+                    return self._send(200, app.verify(str(data.get("environment", ""))))
                 if self.path == "/api/stop":
                     if app.batch:
                         app.batch.stop.set()
@@ -238,14 +272,13 @@ pre{margin:0;white-space:pre-wrap;font-size:12.5px}.err{color:var(--bad)}.mute{c
  <div><label>Source directory (folder with the downloaded files, on this machine)</label><input type="text" id="src" placeholder="D:\attachments"></div>
  <div><label>Mapping CSV (airtable_record_id, project_id, document_folder_id)</label><input type="file" id="map" accept=".csv,text/csv"></div>
  <div><label>Airtable JSON extract</label><input type="file" id="json" accept=".json,application/json"></div>
- <div><label>Workfront host</label><input type="text" id="host" placeholder="https://acme.my.workfront.com"></div>
- <div><label>API version</label><input type="text" id="ver" value="15.0"></div>
- <div><label>API key (kept in memory for this batch only)</label><input type="password" id="key" autocomplete="off"></div>
+ <div><label>Environment (from config.json)</label><select id="env"></select>
+  <div class="mute" id="envinfo" style="margin-top:3px"></div></div>
  <div><label>Concurrency (1–5)</label><input type="number" id="conc" min="1" max="5" value="1"></div>
 </div>
 <div class="row">
  <label style="margin:0"><input type="checkbox" id="dry" checked> Dry run (no uploads, no Workfront calls)</label>
- <button id="go">Start</button><button id="stop" class="sec" disabled>Stop after current files</button>
+ <button class="sec" id="verify">Check API key</button><button id="go">Start</button><button id="stop" class="sec" disabled>Stop after current files</button>
  <span id="msg" class="err"></span></div>
 </section>
 
@@ -282,14 +315,25 @@ $('go').onclick=async()=>{
   $('msg').textContent='';
   try{
     if(!$('map').files[0]||!$('json').files[0])throw new Error('Choose the mapping CSV and the JSON extract');
-    if(!$('dry').checked&&!confirm('Start a REAL upload to Workfront?'))return;
+    if(!$('env').value)throw new Error('Choose an environment');
+    if(!$('dry').checked&&!confirm('Start a REAL upload to '+$('env').value.toUpperCase()+' ('+$('envinfo').dataset.host+')?'))return;
     $('go').disabled=true;
     const body={source_dir:$('src').value,mapping_text:await read($('map').files[0]),json_text:await read($('json').files[0]),
-      host:$('host').value,api_version:$('ver').value,api_key:$('key').value,concurrency:$('conc').value,dry_run:$('dry').checked};
+      environment:$('env').value,concurrency:$('conc').value,dry_run:$('dry').checked};
     since=0;$('live').innerHTML='';$('report').textContent='';counts={};
-    await api('/api/start',body);$('key').value='';startPoll();
+    $('msg').textContent=$('dry').checked?'':'Checking API key…';await api('/api/start',body);$('msg').textContent='';startPoll();
   }catch(e){$('msg').textContent=e.message;$('go').disabled=false}
 };
+let envs=[];
+async function loadEnvs(){
+  try{envs=await api('/api/environments')}catch(e){$('msg').textContent=e.message;return}
+  $('env').innerHTML=envs.map(e=>`<option value="${esc(e.name)}">${esc(e.name)}${e.configured?'':' (not configured)'}</option>`).join('');showEnv()}
+function showEnv(){const e=envs.find(x=>x.name===$('env').value);if(!e)return;
+  $('envinfo').textContent=e.host+' · '+e.api_version;$('envinfo').dataset.host=e.host}
+$('env').onchange=showEnv;
+$('verify').onclick=async()=>{$('msg').className='err';$('msg').textContent='Checking…';
+  try{const r=await api('/api/verify',{environment:$('env').value});$('msg').className='UPLOADED pill';$('msg').textContent='Key valid for '+r.environment+(r.user?' (as '+r.user+')':'')}
+  catch(e){$('msg').className='err';$('msg').textContent=e.message}};
 $('stop').onclick=()=>api('/api/stop',{});
 function startPoll(){if(!poll)poll=setInterval(tick,1000);tick()}
 async function tick(){
@@ -299,7 +343,7 @@ async function tick(){
   const running=s.state==='running';
   $('state').textContent=s.state.replace(/_/g,' ');$('state').className='pill '+(running?'':(s.state==='done'?'UPLOADED':'UPLOAD_FAILED'));
   $('go').disabled=running;$('stop').disabled=!running;
-  $('runinfo').textContent=`Batch started ${s.started}`+(s.results_file?` · writing ${s.results_file}`:' · dry run')+(s.error?` · ${s.error}`:'');
+  $('runinfo').textContent=`Environment ${s.environment} · batch started ${s.started}`+(s.results_file?` · writing ${s.results_file}`:' · dry run')+(s.error?` · ${s.error}`:'');
   $('counts').innerHTML=Object.entries(s.counts).map(([k,v])=>pill(k)+' '+v).join('&nbsp;&nbsp;');
   $('active').innerHTML=s.active.map(a=>{const p=a.size?Math.min(100,100*a.sent/a.size):0;
     return `<tr><td>${esc(a.attachment_id)}</td><td>${esc(a.filename)}</td><td><div class="bar"><i style="width:${p}%"></i></div></td><td>${fmt(a.sent)} / ${fmt(a.size)}</td></tr>`}).join('')||'<tr><td colspan="4" class="mute">Nothing in flight</td></tr>';
@@ -329,7 +373,7 @@ async function loadRows(){
 $('files').onchange=loadRows;$('filter').onchange=loadRows;$('refresh').onclick=()=>loadFiles(false);
 $('dl').onclick=()=>{if($('files').value)location='/api/download?file='+encodeURIComponent($('files').value)};
 $('dlm').onclick=()=>{const f=$('files').value;if(f)location='/api/download?file='+encodeURIComponent(f.replace('.csv','.manual.csv'))};
-loadFiles(true);tick().then(()=>{if(since>0||$('state').textContent==='running')startPoll()});
+loadEnvs();loadFiles(true);tick().then(()=>{if(since>0||$('state').textContent==='running')startPoll()});
 </script></body></html>
 """
 
@@ -338,11 +382,12 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--port", type=int, default=8765)
     p.add_argument("--results-dir", type=Path, default=Path("results"))
+    p.add_argument("--config", type=Path, default=Path("config.json"))
     p.add_argument("--no-browser", action="store_true")
     a = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     logging.getLogger("urllib3").setLevel(logging.WARNING)
-    app = App(a.results_dir)
+    app = App(a.results_dir, a.config)
     srv = ThreadingHTTPServer(("127.0.0.1", a.port), make_handler(app))
     url = f"http://127.0.0.1:{a.port}/"
     print(f"Serving {url}  (results in {a.results_dir.resolve()})  Ctrl+C to quit")
