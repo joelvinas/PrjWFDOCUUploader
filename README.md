@@ -17,19 +17,19 @@ Copy [config.example.json](config.example.json) to `config.json` (git-ignored; i
 
 ## Behaviour
 - Mapping CSV: `airtable_record_id,project_id,document_folder_id` (header optional).
-- JSON: array (or `{"attachments":[...]}` / JSON lines) of entries with `record_id, attachment_id, filename, bytes/size, sha256, file`. One entry = one attachment.
+- JSON: the downloader's `{tablename}.attachments.json`: header fields (`format, base_id, table_id, captured_at, folder, complete`) then an `attachments` array whose entries carry `record_id, attachment_id, filename, bytes, sha256, file, ...`. One entry = one attachment. If the header says `complete: false` the run warns that the extract may be partial. (A bare array or JSON lines also load.)
 - Local file = `<attachment_id><extension of filename>` in `--attachments-dir` (falls back to the downloader's `file` value).
 - Document name = JSON `filename` verbatim. Always a new document; duplicates allowed; idempotency keys on attachment ID.
 - Every real run (CLI or web) writes `results/results_<batch start YYYYMMDD_HHMMSS>.csv` (append-only, fsynced per row) plus a matching `.manual.csv`. `UPLOADED` attachment IDs in **any** `results_*.csv` in the folder are skipped on later runs; everything else is retried.
-- Checks: local size vs JSON `bytes`, local SHA-256 (computed while streaming) vs JSON `sha256` (mismatch = no document created), and Workfront size read-back after create. Read-back mismatch → `UPLOAD_FAILED` + `<results>.manual.csv` (the created `document_id` is in the row; the tool never deletes anything, so clean it up by hand before re-running or you will get a duplicate).
+- Checks: local size vs JSON `bytes` and local SHA-256 (computed while streaming) vs JSON `sha256` (either mismatch = `UPLOAD_FAILED`, no document created). After create, the Workfront size is read back: a mismatch or unreadable size is **`SIZE_CHECK_FAILED`**, a distinct status meaning *the document exists* but is unverified. It is never deleted, it is listed in `.manual.csv` with its `document_id`, and later runs skip it (`SKIPPED_DONE` with a note) so no duplicate is created.
 - Files >= `--large-gb` get 2 attempts, then `MANUAL_UPLOAD`. 429/5xx/connection errors back off 2s, 4s, ….
 - Streams uploads in 8 MiB chunks, so file size is bounded by Workfront, not memory.
 - Dry run makes no network calls and writes no files; exit code 1 if it found problems.
 
-## Still to confirm against the sandbox (1 file)
-1. `create_document` payload in `wf_uploader.py` (`POST /document`, `updates` with `name, docObjCode, objID, folderIDs, handle, currentVersion`). Whether `folderIDs` or `folderID` is accepted and whether `currentVersion` is required.
-2. Read-back field (`currentVersion:fileSize` vs `docSize`).
-3. A real JSON record matches the schema above (PrjDataMigratorTool repo not accessible from this session, so field names come from the spec).
+## Confirmed / assumptions
+- Create-document payload (`POST /document`, `updates` with `name, docObjCode, objID, folderIDs, handle, currentVersion`) is accepted as-is; verify on the first sandbox file.
+- Size read-back reads `currentVersion:fileSize` (falls back to `docSize`).
+- The `folder` header in the extract is not used; the source directory is whatever you give the tool.
 
 Tests: `pip install pytest && pytest`.
 

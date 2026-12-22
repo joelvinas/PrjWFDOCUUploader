@@ -72,13 +72,32 @@ def test_upload_and_idempotent_rerun(env):
     assert sum(r["status"] == "SKIPPED_DONE" for r in rows(cfg.results_path)) == 2
 
 
-def test_size_mismatch_goes_manual(env):
+def test_size_mismatch_is_distinct_and_not_retried(env):
     cfg, client = env
     client.size_delta = 1
     w.run(cfg)
-    assert {r["status"] for r in rows(cfg.results_path) if r["attachment_id"] in ("attA", "attB")} == {"UPLOAD_FAILED"}
+    r = [x for x in rows(cfg.results_path) if x["attachment_id"] in ("attA", "attB")]
+    assert {x["status"] for x in r} == {"SIZE_CHECK_FAILED"}
+    assert all(x["document_id"] for x in r)          # document kept and referenced
     assert len(rows(cfg.manual_path)) == 2
-    assert w.load_done(cfg.results_path) == set()
+    assert set(w.load_done(cfg.results_path)) == {"attA", "attB"}
+    w.run(cfg)                                       # rerun must not create duplicates
+    assert len(client.docs) == 2
+
+
+def test_wrapped_extract_with_header(tmp_path, capsys):
+    j = tmp_path / "Table.attachments.json"
+    j.write_text(json.dumps({"format": 1, "base_id": "app1", "table_id": "tbl1", "complete": False,
+                             "captured_at": "2026-01-01", "folder": "x",
+                             "attachments": [{"record_id": "r", "attachment_id": "attZ", "filename": "a.b.pdf"}]}))
+    assert w.load_index(j)["r"][0].filename == "a.b.pdf"
+    assert w.read_header(j)["complete"] is False
+    cfg = w.Config(host="", api_version="v21.0", api_key="", json_path=j, mapping_path=tmp_path / "m.csv",
+                   attachments_dir=tmp_path, results_path=tmp_path / "r.csv", manual_path=tmp_path / "x.csv",
+                   dry_run=True)
+    (tmp_path / "m.csv").write_text("r,P,F\n")
+    w.run(cfg)
+    assert "complete=false" in capsys.readouterr().out
 
 
 def test_large_file_failure_is_manual(env):
@@ -167,8 +186,8 @@ def test_done_is_scoped_per_environment(tmp_path):
     b, _ = w.batch_paths(tmp_path, env="prod")
     a.write_text("attachment_id,status\nattA,UPLOADED\n")
     b.write_text("attachment_id,status\n")
-    assert w.load_done(w.result_files(tmp_path, "sb01")) == {"attA"}
-    assert w.load_done(w.result_files(tmp_path, "prod")) == set()
+    assert set(w.load_done(w.result_files(tmp_path, "sb01"))) == {"attA"}
+    assert set(w.load_done(w.result_files(tmp_path, "prod"))) == set()
 
 
 def test_load_environments(tmp_path):

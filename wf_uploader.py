@@ -41,6 +41,7 @@ SKIPPED_DONE = "SKIPPED_DONE"
 FILE_MISSING = "FILE_MISSING"
 NO_RECORD = "NO_RECORD"
 UPLOAD_FAILED = "UPLOAD_FAILED"
+SIZE_CHECK_FAILED = "SIZE_CHECK_FAILED"  # document WAS created; read-back size differs/unreadable
 DOC_CREATE_FAILED = "DOC_CREATE_FAILED"
 MANUAL_UPLOAD = "MANUAL_UPLOAD"
 
@@ -166,6 +167,15 @@ def _iter_json_entries(path: Path) -> Iterator[dict]:
         yield e
 
 
+def read_header(path: Path) -> dict:
+    """Extract-level fields (format, base_id, table_id, captured_at, folder, complete, ...)."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except json.JSONDecodeError:
+        return {}
+    return {k: v for k, v in data.items() if k != "attachments"} if isinstance(data, dict) else {}
+
+
 def load_index(path: Path) -> dict[str, list[Attachment]]:
     """record_id -> attachments. One JSON entry == one attachment."""
     index: dict[str, list[Attachment]] = {}
@@ -254,19 +264,27 @@ def result_files(results_dir: Path, env: str = "") -> list[Path]:
                   if p.name.endswith(suffix) and not p.name.endswith(".manual.csv"))
 
 
-def load_done(paths) -> set[str]:
-    """Attachment IDs recorded UPLOADED in any of the given results CSVs."""
+DONE_STATUSES = {UPLOADED, SIZE_CHECK_FAILED}  # a Workfront document exists for these
+
+
+def load_done(paths) -> dict[str, str]:
+    """attachment_id -> status for every attachment that already has a Workfront document.
+
+    SIZE_CHECK_FAILED counts: the document exists (never deleted by this tool), so retrying
+    would create a duplicate. It stays on the manual list for a person to review.
+    """
     if isinstance(paths, (str, Path)):
         paths = [paths]
-    done: set[str] = set()
+    done: dict[str, str] = {}
     for path in paths:
         path = Path(path)
         if not path.exists():
             continue
         with path.open(newline="", encoding="utf-8-sig") as f:
             for r in csv.DictReader(f):
-                if r.get("status") == UPLOADED and r.get("attachment_id"):
-                    done.add(r["attachment_id"])
+                if r.get("status") in DONE_STATUSES and r.get("attachment_id"):
+                    if done.get(r["attachment_id"]) != UPLOADED:
+                        done[r["attachment_id"]] = r["status"]
     return done
 
 
@@ -472,9 +490,11 @@ def process(cfg: Config, client: WorkfrontClient, results: ResultsLog,
     try:
         remote = with_retry(cfg, attempts, lambda: client.document_size(doc_id))
     except WFError as e:
-        return fail(UPLOAD_FAILED, f"read-back failed: {e}", sha, doc_id, to_manual=True)
+        return fail(SIZE_CHECK_FAILED, f"document {doc_id} created but size read-back failed: {e}",
+                    sha, doc_id, to_manual=True)
     if remote != size:
-        return fail(UPLOAD_FAILED, f"size mismatch: Workfront {remote} vs local {size}",
+        return fail(SIZE_CHECK_FAILED,
+                    f"document {doc_id} created but Workfront size {remote} != local {size}",
                     sha, doc_id, to_manual=True)
 
     results.append(**base, local_sha256=sha, document_id=doc_id, status=UPLOADED, error="")
@@ -520,8 +540,12 @@ def run(cfg: Config, out=print) -> int:
     index = load_index(cfg.json_path)
     rows = load_mapping(cfg.mapping_path)
     done = load_done(cfg.done_paths or [cfg.results_path])
-    log.info("%d mapping row(s), %d record(s) in JSON, %d already UPLOADED",
+    log.info("%d mapping row(s), %d record(s) in JSON, %d attachment(s) already have documents",
              len(rows), len(index), len(done))
+    hdr = read_header(cfg.json_path)
+    if hdr.get("complete") is False:
+        out("WARNING: extract header says complete=false; the download may be partial "
+            f"(captured_at={hdr.get('captured_at')}). Records may be missing.")
     if cfg.dry_run:
         return dry_run(cfg, rows, index, done, out)
 
@@ -547,7 +571,9 @@ def run(cfg: Config, out=print) -> int:
                         document_folder_id=fid, filename=a.filename)
             if a.attachment_id in done or a.attachment_id in seen:
                 if a.attachment_id in done:
-                    results.append(**base, status=SKIPPED_DONE)
+                    note = ("document exists; earlier size check failed, review manually"
+                            if done[a.attachment_id] == SIZE_CHECK_FAILED else "")
+                    results.append(**base, status=SKIPPED_DONE, error=note)
                     tally(SKIPPED_DONE)
                 continue
             seen.add(a.attachment_id)
@@ -581,7 +607,7 @@ def run(cfg: Config, out=print) -> int:
             tally(s)
     results.close(); manual.close()
     out("Summary: " + (", ".join(f"{k}={v}" for k, v in sorted(counts.items())) or "nothing to do"))
-    return 0 if not {UPLOAD_FAILED, DOC_CREATE_FAILED, MANUAL_UPLOAD} & counts.keys() else 1
+    return 0 if not {UPLOAD_FAILED, DOC_CREATE_FAILED, MANUAL_UPLOAD, SIZE_CHECK_FAILED} & counts.keys() else 1
 
 
 def parse_args(argv=None) -> Config:
