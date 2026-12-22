@@ -13,7 +13,7 @@ Drop `--dry-run` to upload (`--env` is then required; the API key is checked fir
 `--max-attempts` (default 3), `--large-gb` (default 1), `--results-dir` (default `results`).
 
 ## Configuration (`config.json`)
-Copy [config.example.json](config.example.json) to `config.json` (git-ignored; it holds secrets). It defines `prod`, `preview`, `sb01` and `sb02`, each with `host` (e.g. `https://mycompany.my.adobe.com`), `api_version` (default `v21.0`) and `api_key`. Environments that still hold the placeholder values show as "not configured" and can't be used. The file is re-read on every request, so edits apply without restarting the web server. Result files are named `results_<start>_<env>.csv` and the skip-if-`UPLOADED` check only looks at files of the *same environment*, so a sandbox test never blocks the real upload.
+Copy [config.example.json](config.example.json) to `config.json` (git-ignored; it holds secrets). It defines `prod`, `preview`, `sb01` and `sb02`, each with `host` (e.g. `https://mycompany.my.workfront.adobe.com`; preview/sandbox hosts replace `my` with `preview`, `sb01` or `sb02`; each environment has its own API key), `api_version` (default `v21.0`) and `api_key`. Environments that still hold the placeholder values show as "not configured" and can't be used. The file is re-read on every request, so edits apply without restarting the web server. Result files are named `results_<start>_<env>.csv` and the skip-if-`UPLOADED` check only looks at files of the *same environment*, so a sandbox test never blocks the real upload.
 
 ## Behaviour
 - Mapping CSV: `airtable_record_id,project_id,document_folder_id` (header optional).

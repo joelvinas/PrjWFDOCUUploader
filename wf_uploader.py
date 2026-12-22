@@ -336,7 +336,7 @@ class WorkfrontClient:
     def check_key(self) -> str:
         """Cheap authenticated read; raises WFError with a plain-English reason."""
         try:
-            r = self.s.get(f"{self.cfg.base}/user", params={"fields": "ID,name", "$$LIMIT": 1},
+            r = self.s.get(f"{self.cfg.base}/user/search?ID=$$USER.ID&fields=ID",
                            timeout=(10, 20))
         except requests.RequestException as e:
             raise WFError(f"cannot reach {self.cfg.host}: {type(e).__name__}")
@@ -351,7 +351,9 @@ class WorkfrontClient:
             msg = (body.get("error") or {}).get("message", f"HTTP {r.status_code}")
             raise WFError(f"API key check failed: {msg}"[:300])
         rows = body.get("data") or []
-        return rows[0].get("name", "") if rows else "ok"
+        if not rows or not rows[0].get("ID"):
+            raise WFError("API key check returned no user; the key may not be valid")
+        return f"user {rows[0]['ID']}"
 
     def upload(self, path: Path, filename: str, progress=None) -> tuple[str, str]:
         """Stream the file as multipart/form-data. Returns (handle, sha256 of bytes sent)."""

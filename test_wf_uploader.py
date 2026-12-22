@@ -129,7 +129,7 @@ def test_web_batch_and_download(env, monkeypatch, tmp_path):
     conf = tmp_path / "config.json"
     conf.write_text(json.dumps({"environments": {
         "sb01": {"host": "https://acme.example.com", "api_version": "v21.0", "api_key": "SECRET"},
-        "prod": {"host": "https://mycompany.my.adobe.com", "api_key": "YOUR_PROD_API_KEY"}}}))
+        "prod": {"host": "https://mycompany.my.workfront.adobe.com", "api_key": "YOUR_PROD_API_KEY"}}}))
     app = wf_web.App(tmp_path / "res", conf)
     srv = ThreadingHTTPServer(("127.0.0.1", 0), wf_web.make_handler(app))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -197,3 +197,36 @@ def test_load_environments(tmp_path):
     assert (e.host, e.api_version, e.configured) == ("https://a.b", "v21.0", True)
     with pytest.raises(ValueError):
         w.load_environments(tmp_path / "missing.json")
+
+
+def test_check_key_request_and_responses():
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    seen = []
+
+    class H(BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen.append((self.path, self.headers.get("apiKey")))
+            good = self.headers.get("apiKey") == "GOOD"
+            self.send_response(200 if good else 401)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"data": [{"ID": "u1"}]} if good else
+                                        {"error": {"message": "bad key"}}).encode())
+
+        def log_message(self, *a):
+            pass
+
+    srv = HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    def client(key):
+        return w.WorkfrontClient(w.Config(
+            host=f"http://127.0.0.1:{srv.server_port}", api_version="v21.0", api_key=key,
+            json_path=None, mapping_path=None, attachments_dir=None, results_path=None, manual_path=None))
+
+    assert client("GOOD").check_key() == "user u1"
+    assert seen[0] == ("/attask/api/v21.0/user/search?ID=$$USER.ID&fields=ID", "GOOD")
+    with pytest.raises(w.WFError, match="rejected"):
+        client("BAD").check_key()
+    srv.shutdown()
