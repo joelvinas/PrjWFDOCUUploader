@@ -11,7 +11,7 @@ class FakeClient:
     def __init__(self, fail_create=False, size_delta=0):
         self.docs, self.fail_create, self.size_delta, self.n = {}, fail_create, size_delta, 0
 
-    def upload(self, path, filename):
+    def upload(self, path, filename, progress=None):
         data = path.read_bytes()
         return f"h{len(data)}", hashlib.sha256(data).hexdigest()
 
@@ -92,3 +92,48 @@ def test_dry_run_writes_nothing(env, capsys):
 
 def test_secret_scrubbed():
     assert "SECRET" not in w.scrub("bad SECRET here", "SECRET")
+
+
+# ------------------------------------------------------------------ web front-end
+def test_web_batch_and_download(env, monkeypatch, tmp_path):
+    import threading, time, urllib.request, urllib.error
+    from http.server import ThreadingHTTPServer
+    import wf_web
+    cfg, client = env
+    app = wf_web.App(tmp_path / "res")
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), wf_web.make_handler(app))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_port}"
+
+    def post(path, d):
+        req = urllib.request.Request(base + path, json.dumps(d).encode(),
+                                     {"Content-Type": "application/json"})
+        return json.load(urllib.request.urlopen(req))
+
+    def get(path):
+        return urllib.request.urlopen(base + path).read()
+
+    body = dict(source_dir=str(cfg.attachments_dir), mapping_text=cfg.mapping_path.read_text(),
+                json_text=cfg.json_path.read_text(), host="https://x", api_key="SECRET")
+    post("/api/start", dict(body, dry_run=True))
+    for _ in range(50):
+        s = json.loads(get("/api/status?since=0"))
+        if s["state"] != "running":
+            break
+        time.sleep(0.1)
+    assert any("present locally" in e.get("line", "") for e in s["events"])
+    assert app.files() == []  # dry run writes no results file
+
+    post("/api/start", body)
+    for _ in range(50):
+        s = json.loads(get("/api/status?since=0"))
+        if s["state"] != "running":
+            break
+        time.sleep(0.1)
+    assert s["counts"]["UPLOADED"] == 2 and s["results_file"].startswith("results_")
+    assert "SECRET" not in json.dumps(s)
+    name = next(f["name"] for f in app.files() if not f["manual"])
+    assert b"UPLOADED" in get("/api/download?file=" + name)
+    with pytest.raises(urllib.error.HTTPError):  # path traversal / arbitrary files refused
+        get("/api/download?file=../../x.csv")
+    srv.shutdown()

@@ -64,6 +64,13 @@ class Config:
     large_bytes: int = 1 * 1024**3  # files >= this get only 2 attempts, then MANUAL_UPLOAD
     backoff_base: float = 2.0
     timeout: tuple = (30, 3600)
+    done_paths: list = field(default_factory=list)  # result files consulted for UPLOADED IDs
+    on_event: object = None   # callable(dict) for live monitoring (row / start / progress)
+    stop: object = None       # threading.Event; set to stop after in-flight files
+
+    def emit(self, **ev):
+        if self.on_event:
+            self.on_event(ev)
 
     @property
     def base(self) -> str:
@@ -165,8 +172,8 @@ def local_path(cfg: Config, att: Attachment) -> Path | None:
 class ResultsLog:
     """Append-only CSV, flushed + fsynced after each row."""
 
-    def __init__(self, path: Path, fields: list[str]):
-        self.path, self.fields = path, fields
+    def __init__(self, path: Path, fields: list[str], listener=None):
+        self.path, self.fields, self.listener = path, fields, listener
         self.lock = threading.Lock()
         new = not path.exists() or path.stat().st_size == 0
         self.f = path.open("a", newline="", encoding="utf-8")
@@ -184,14 +191,33 @@ class ResultsLog:
         with self.lock:
             self.w.writerow({k: row.get(k, "") for k in self.fields})
             self._sync()
+        if self.listener:
+            self.listener(dict(row, type="row"))
 
     def close(self):
         self.f.close()
 
 
-def load_done(path: Path) -> set[str]:
+def batch_paths(results_dir: Path, start: datetime | None = None) -> tuple[Path, Path]:
+    """results_<batch start>.csv and its manual-upload list."""
+    stamp = (start or datetime.now()).strftime("%Y%m%d_%H%M%S")
+    return results_dir / f"results_{stamp}.csv", results_dir / f"results_{stamp}.manual.csv"
+
+
+def result_files(results_dir: Path) -> list[Path]:
+    """Every batch results CSV (oldest first), excluding manual-upload lists."""
+    return sorted(p for p in results_dir.glob("results_*.csv") if not p.name.endswith(".manual.csv"))
+
+
+def load_done(paths) -> set[str]:
+    """Attachment IDs recorded UPLOADED in any of the given results CSVs."""
+    if isinstance(paths, (str, Path)):
+        paths = [paths]
     done: set[str] = set()
-    if path.exists():
+    for path in paths:
+        path = Path(path)
+        if not path.exists():
+            continue
         with path.open(newline="", encoding="utf-8-sig") as f:
             for r in csv.DictReader(f):
                 if r.get("status") == UPLOADED and r.get("attachment_id"):
@@ -209,13 +235,17 @@ class WFError(Exception):
 class _HashingFile:
     """File-like that hashes bytes as requests streams them."""
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, progress=None):
         self.f = path.open("rb")
         self.h = hashlib.sha256()
+        self.progress, self.sent = progress, 0
 
     def read(self, n=-1):
         b = self.f.read(CHUNK if n is None or n < 0 else n)
         self.h.update(b)
+        self.sent += len(b)
+        if self.progress and b:
+            self.progress(self.sent)
         return b
 
     def close(self):
@@ -240,7 +270,7 @@ class WorkfrontClient:
             raise WFError(f"HTTP {r.status_code}: {msg}"[:500])
         return body
 
-    def upload(self, path: Path, filename: str) -> tuple[str, str]:
+    def upload(self, path: Path, filename: str, progress=None) -> tuple[str, str]:
         """Stream the file as multipart/form-data. Returns (handle, sha256 of bytes sent)."""
         size = path.stat().st_size
         boundary = uuid.uuid4().hex
@@ -248,7 +278,7 @@ class WorkfrontClient:
         head = (f'--{boundary}\r\nContent-Disposition: form-data; name="uploadedFile"; '
                 f'filename="{safe}"\r\nContent-Type: application/octet-stream\r\n\r\n').encode("utf-8")
         tail = f"\r\n--{boundary}--\r\n".encode()
-        hf = _HashingFile(path)
+        hf = _HashingFile(path, progress)
 
         def body():
             yield head
@@ -336,6 +366,15 @@ def process(cfg: Config, client: WorkfrontClient, results: ResultsLog,
     large = size >= cfg.large_bytes
     attempts = 2 if large else cfg.max_attempts
     sk = cfg.api_key
+    cfg.emit(type="start", attachment_id=att.attachment_id, filename=att.filename,
+             size=size, project_id=job.project_id, document_folder_id=job.folder_id)
+    last = [0.0]
+
+    def progress(sent):
+        now = time.monotonic()
+        if now - last[0] > 0.5 or sent >= size:
+            last[0] = now
+            cfg.emit(type="progress", attachment_id=att.attachment_id, sent=sent, size=size)
 
     def fail(status, err, sha="", doc_id="", to_manual=False):
         err = scrub(err, sk)
@@ -353,7 +392,7 @@ def process(cfg: Config, client: WorkfrontClient, results: ResultsLog,
         return fail(UPLOAD_FAILED, f"local size {size} != JSON bytes {att.size}")
 
     try:
-        handle, sha = with_retry(cfg, attempts, lambda: client.upload(path, att.filename))
+        handle, sha = with_retry(cfg, attempts, lambda: client.upload(path, att.filename, progress))
     except WFError as e:
         return fail(UPLOAD_FAILED, e)
     if att.sha256 and att.sha256 != sha:
@@ -378,7 +417,7 @@ def process(cfg: Config, client: WorkfrontClient, results: ResultsLog,
     return UPLOADED
 
 
-def dry_run(cfg: Config, rows, index, done) -> int:
+def dry_run(cfg: Config, rows, index, done, print=print) -> int:
     tot_att = tot_present = tot_bytes = 0
     blanks, missing, no_rec = [], [], []
     for n, (rid, pid, fid) in enumerate(rows, 2):
@@ -412,16 +451,16 @@ def dry_run(cfg: Config, rows, index, done) -> int:
     return 1 if (blanks or missing or no_rec) else 0
 
 
-def run(cfg: Config) -> int:
+def run(cfg: Config, out=print) -> int:
     index = load_index(cfg.json_path)
     rows = load_mapping(cfg.mapping_path)
-    done = load_done(cfg.results_path)
+    done = load_done(cfg.done_paths or [cfg.results_path])
     log.info("%d mapping row(s), %d record(s) in JSON, %d already UPLOADED",
              len(rows), len(index), len(done))
     if cfg.dry_run:
-        return dry_run(cfg, rows, index, done)
+        return dry_run(cfg, rows, index, done, out)
 
-    results = ResultsLog(cfg.results_path, RESULT_FIELDS)
+    results = ResultsLog(cfg.results_path, RESULT_FIELDS, cfg.on_event)
     manual = ResultsLog(cfg.manual_path, MANUAL_FIELDS)
     client = WorkfrontClient(cfg)
     jobs: list[tuple[Job, Path]] = []
@@ -460,6 +499,8 @@ def run(cfg: Config) -> int:
 
     def work(item):
         job, p = item
+        if cfg.stop is not None and cfg.stop.is_set():
+            return "STOPPED"
         try:
             return process(cfg, client, results, manual, job, p)
         except Exception as e:  # one bad file never stops the batch
@@ -474,7 +515,7 @@ def run(cfg: Config) -> int:
         for s in ex.map(work, jobs):
             tally(s)
     results.close(); manual.close()
-    print("Summary:", ", ".join(f"{k}={v}" for k, v in sorted(counts.items())) or "nothing to do")
+    out("Summary: " + (", ".join(f"{k}={v}" for k, v in sorted(counts.items())) or "nothing to do"))
     return 0 if not {UPLOAD_FAILED, DOC_CREATE_FAILED, MANUAL_UPLOAD} & counts.keys() else 1
 
 
@@ -485,8 +526,9 @@ def parse_args(argv=None) -> Config:
     p.add_argument("--json", required=True, type=Path, help="Airtable extract JSON")
     p.add_argument("--mapping", required=True, type=Path, help="record_id,project_id,folder_id CSV")
     p.add_argument("--attachments-dir", required=True, type=Path)
-    p.add_argument("--results", required=True, type=Path, help="results/idempotency CSV (appended)")
-    p.add_argument("--manual-list", type=Path, help="default: <results>.manual.csv")
+    p.add_argument("--results-dir", type=Path, default=Path("results"),
+                   help="each run writes results_<batch start>.csv here; UPLOADED IDs in any "
+                        "results_*.csv in this folder are skipped")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--concurrency", type=int, default=1, choices=range(1, 6), metavar="1-5")
     p.add_argument("--max-attempts", type=int, default=3)
@@ -496,10 +538,12 @@ def parse_args(argv=None) -> Config:
     key = os.environ.get("WF_API_KEY", "")  # env only: never on the command line
     if not a.dry_run and (not a.host or not key):
         p.error("--host (or WF_HOST) and the WF_API_KEY environment variable are required")
+    a.results_dir.mkdir(parents=True, exist_ok=True) if not a.dry_run else None
+    results_path, manual_path = batch_paths(a.results_dir)
     return Config(
         host=a.host or "", api_version=a.api_version, api_key=key, json_path=a.json,
-        mapping_path=a.mapping, attachments_dir=a.attachments_dir, results_path=a.results,
-        manual_path=a.manual_list or a.results.with_suffix(".manual.csv"), dry_run=a.dry_run,
+        mapping_path=a.mapping, attachments_dir=a.attachments_dir, results_path=results_path,
+        manual_path=manual_path, done_paths=result_files(a.results_dir), dry_run=a.dry_run,
         concurrency=a.concurrency, max_attempts=a.max_attempts,
         large_bytes=int(a.large_gb * 1024**3))
 
