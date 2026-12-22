@@ -1,0 +1,517 @@
+#!/usr/bin/env python3
+"""Workfront document uploader.
+
+Uploads files downloaded from Airtable (named <attachment_id><ext> in one flat
+folder) into Workfront document folders, driven by a 3-column mapping CSV.
+See README.md for the full contract.
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import json
+import logging
+import os
+import sys
+import threading
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Iterator
+
+import requests
+
+log = logging.getLogger("wf_uploader")
+
+RESULT_FIELDS = [
+    "timestamp", "airtable_record_id", "attachment_id", "project_id",
+    "document_folder_id", "filename", "local_size_bytes", "local_sha256",
+    "document_id", "status", "error",
+]
+MANUAL_FIELDS = ["timestamp", "airtable_record_id", "attachment_id", "project_id",
+                 "document_folder_id", "filename", "document_id", "reason"]
+
+UPLOADED = "UPLOADED"
+SKIPPED_DONE = "SKIPPED_DONE"
+FILE_MISSING = "FILE_MISSING"
+NO_RECORD = "NO_RECORD"
+UPLOAD_FAILED = "UPLOAD_FAILED"
+DOC_CREATE_FAILED = "DOC_CREATE_FAILED"
+MANUAL_UPLOAD = "MANUAL_UPLOAD"
+
+CHUNK = 8 * 1024 * 1024
+TRANSIENT = {429, 500, 502, 503, 504}
+
+
+# --------------------------------------------------------------------------- config
+@dataclass
+class Config:
+    host: str
+    api_version: str
+    api_key: str
+    json_path: Path
+    mapping_path: Path
+    attachments_dir: Path
+    results_path: Path
+    manual_path: Path
+    dry_run: bool = False
+    concurrency: int = 1
+    max_attempts: int = 3
+    large_bytes: int = 1 * 1024**3  # files >= this get only 2 attempts, then MANUAL_UPLOAD
+    backoff_base: float = 2.0
+    timeout: tuple = (30, 3600)
+
+    @property
+    def base(self) -> str:
+        return f"{self.host.rstrip('/')}/attask/api/v{self.api_version.lstrip('v')}"
+
+
+class RedactFilter(logging.Filter):
+    def __init__(self, secret: str):
+        super().__init__()
+        self.secret = secret
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if self.secret:
+            record.msg = str(record.getMessage()).replace(self.secret, "***")
+            record.args = ()
+        return True
+
+
+def scrub(text: object, secret: str) -> str:
+    s = str(text)
+    return s.replace(secret, "***") if secret else s
+
+
+# --------------------------------------------------------------------------- inputs
+@dataclass
+class Attachment:
+    record_id: str
+    attachment_id: str
+    filename: str
+    file: str = ""        # on-disk name recorded by the downloader, if any
+    size: int | None = None
+    sha256: str = ""
+
+
+def _iter_json_entries(path: Path) -> Iterator[dict]:
+    """Accept a JSON array, {"attachments"|"records"|"items": [...]}, or JSON lines."""
+    text = path.read_text(encoding="utf-8-sig")
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        for line in text.splitlines():
+            if line.strip():
+                yield json.loads(line)
+        return
+    if isinstance(data, dict):
+        for key in ("attachments", "records", "items", "data"):
+            if isinstance(data.get(key), list):
+                data = data[key]
+                break
+        else:
+            data = [data]
+    for e in data:
+        yield e
+
+
+def load_index(path: Path) -> dict[str, list[Attachment]]:
+    """record_id -> attachments. One JSON entry == one attachment."""
+    index: dict[str, list[Attachment]] = {}
+    for e in _iter_json_entries(path):
+        rid, aid = e.get("record_id"), e.get("attachment_id")
+        if not rid or not aid:
+            continue
+        size = e.get("bytes", e.get("size"))
+        index.setdefault(rid, []).append(Attachment(
+            record_id=rid, attachment_id=aid, filename=e.get("filename") or "",
+            file=e.get("file") or "", sha256=(e.get("sha256") or "").lower(),
+            size=int(size) if isinstance(size, (int, float)) or str(size).isdigit() else None,
+        ))
+    return index
+
+
+def load_mapping(path: Path) -> list[tuple[str, str, str]]:
+    rows = []
+    with path.open(newline="", encoding="utf-8-sig") as f:
+        for i, r in enumerate(csv.reader(f)):
+            if not r or not any(c.strip() for c in r):
+                continue
+            r = [c.strip() for c in r] + ["", "", ""]
+            if i == 0 and r[0].lower() == "airtable_record_id":
+                continue  # header
+            rows.append((r[0], r[1], r[2]))
+    return rows
+
+
+def local_path(cfg: Config, att: Attachment) -> Path | None:
+    """<attachment_id><ext of original filename>; fall back to the downloader's `file`."""
+    ext = Path(att.filename).suffix
+    candidates = [att.attachment_id + ext]
+    if att.file:
+        candidates.append(Path(att.file).name)
+    for name in candidates:
+        p = cfg.attachments_dir / name
+        if p.is_file():
+            return p
+    return None
+
+
+# --------------------------------------------------------------------------- results log
+class ResultsLog:
+    """Append-only CSV, flushed + fsynced after each row."""
+
+    def __init__(self, path: Path, fields: list[str]):
+        self.path, self.fields = path, fields
+        self.lock = threading.Lock()
+        new = not path.exists() or path.stat().st_size == 0
+        self.f = path.open("a", newline="", encoding="utf-8")
+        self.w = csv.DictWriter(self.f, fieldnames=fields)
+        if new:
+            self.w.writeheader()
+            self._sync()
+
+    def _sync(self):
+        self.f.flush()
+        os.fsync(self.f.fileno())
+
+    def append(self, **row):
+        row.setdefault("timestamp", datetime.now(timezone.utc).isoformat(timespec="seconds"))
+        with self.lock:
+            self.w.writerow({k: row.get(k, "") for k in self.fields})
+            self._sync()
+
+    def close(self):
+        self.f.close()
+
+
+def load_done(path: Path) -> set[str]:
+    done: set[str] = set()
+    if path.exists():
+        with path.open(newline="", encoding="utf-8-sig") as f:
+            for r in csv.DictReader(f):
+                if r.get("status") == UPLOADED and r.get("attachment_id"):
+                    done.add(r["attachment_id"])
+    return done
+
+
+# --------------------------------------------------------------------------- Workfront client
+class WFError(Exception):
+    def __init__(self, msg: str, transient: bool = False):
+        super().__init__(msg)
+        self.transient = transient
+
+
+class _HashingFile:
+    """File-like that hashes bytes as requests streams them."""
+
+    def __init__(self, path: Path):
+        self.f = path.open("rb")
+        self.h = hashlib.sha256()
+
+    def read(self, n=-1):
+        b = self.f.read(CHUNK if n is None or n < 0 else n)
+        self.h.update(b)
+        return b
+
+    def close(self):
+        self.f.close()
+
+
+class WorkfrontClient:
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        self.s = requests.Session()
+        self.s.headers["apiKey"] = cfg.api_key
+
+    def _check(self, r: requests.Response) -> dict:
+        if r.status_code in TRANSIENT:
+            raise WFError(f"HTTP {r.status_code}", transient=True)
+        try:
+            body = r.json()
+        except ValueError:
+            raise WFError(f"HTTP {r.status_code}: non-JSON response")
+        if r.status_code >= 400 or (isinstance(body, dict) and "error" in body):
+            msg = (body.get("error") or {}).get("message", "") if isinstance(body, dict) else ""
+            raise WFError(f"HTTP {r.status_code}: {msg}"[:500])
+        return body
+
+    def upload(self, path: Path, filename: str) -> tuple[str, str]:
+        """Stream the file as multipart/form-data. Returns (handle, sha256 of bytes sent)."""
+        size = path.stat().st_size
+        boundary = uuid.uuid4().hex
+        safe = filename.replace('"', "%22").replace("\r", "").replace("\n", "")
+        head = (f'--{boundary}\r\nContent-Disposition: form-data; name="uploadedFile"; '
+                f'filename="{safe}"\r\nContent-Type: application/octet-stream\r\n\r\n').encode("utf-8")
+        tail = f"\r\n--{boundary}--\r\n".encode()
+        hf = _HashingFile(path)
+
+        def body():
+            yield head
+            while chunk := hf.read(CHUNK):
+                yield chunk
+            yield tail
+
+        try:
+            try:
+                r = self.s.post(
+                    f"{self.cfg.base}/upload", data=body(), timeout=self.cfg.timeout,
+                    headers={"Content-Type": f"multipart/form-data; boundary={boundary}",
+                             "Content-Length": str(len(head) + size + len(tail))})
+            except requests.RequestException as e:
+                raise WFError(f"{type(e).__name__}: {e}", transient=True)
+            data = self._check(r).get("data") or {}
+            handle = data.get("handle")
+            if not handle:
+                raise WFError("upload response had no handle")
+            return handle, hf.h.hexdigest()
+        finally:
+            hf.close()
+
+    def create_document(self, name: str, handle: str, project_id: str, folder_id: str) -> str:
+        # TO CONFIRM against sandbox (see README): payload shape for POST /document.
+        payload = {
+            "name": name,
+            "docObjCode": "PROJ",
+            "objID": project_id,
+            "folderIDs": [folder_id],
+            "handle": handle,
+            "currentVersion": {"version": "v1.0", "fileName": name},
+        }
+        try:
+            r = self.s.post(f"{self.cfg.base}/document", json={"updates": payload},
+                            timeout=self.cfg.timeout)
+        except requests.RequestException as e:
+            raise WFError(f"{type(e).__name__}: {e}", transient=True)
+        doc_id = (self._check(r).get("data") or {}).get("ID")
+        if not doc_id:
+            raise WFError("create response had no document ID")
+        return doc_id
+
+    def document_size(self, doc_id: str) -> int:
+        try:
+            r = self.s.get(f"{self.cfg.base}/document/{doc_id}",
+                           params={"fields": "currentVersion:fileSize,docSize"},
+                           timeout=self.cfg.timeout)
+        except requests.RequestException as e:
+            raise WFError(f"{type(e).__name__}: {e}", transient=True)
+        d = self._check(r).get("data") or {}
+        size = (d.get("currentVersion") or {}).get("fileSize", d.get("docSize"))
+        if size is None:
+            raise WFError("read-back returned no size")
+        return int(size)
+
+
+def with_retry(cfg: Config, attempts: int, fn):
+    for n in range(1, attempts + 1):
+        try:
+            return fn()
+        except WFError as e:
+            if not e.transient or n == attempts:
+                raise
+            delay = cfg.backoff_base ** n
+            log.warning("transient error (%s); retry %d/%d in %.0fs", e, n, attempts - 1, delay)
+            time.sleep(delay)
+
+
+# --------------------------------------------------------------------------- processing
+@dataclass
+class Job:
+    att: Attachment
+    project_id: str
+    folder_id: str
+
+
+def process(cfg: Config, client: WorkfrontClient, results: ResultsLog,
+            manual: ResultsLog, job: Job, path: Path) -> str:
+    att = job.att
+    size = path.stat().st_size
+    base = dict(airtable_record_id=att.record_id, attachment_id=att.attachment_id,
+                project_id=job.project_id, document_folder_id=job.folder_id,
+                filename=att.filename, local_size_bytes=size)
+    large = size >= cfg.large_bytes
+    attempts = 2 if large else cfg.max_attempts
+    sk = cfg.api_key
+
+    def fail(status, err, sha="", doc_id="", to_manual=False):
+        err = scrub(err, sk)
+        if large and status in (UPLOAD_FAILED, DOC_CREATE_FAILED) and not to_manual:
+            status, to_manual = MANUAL_UPLOAD, True
+        results.append(**base, local_sha256=sha, document_id=doc_id, status=status, error=err)
+        if to_manual:
+            manual.append(airtable_record_id=att.record_id, attachment_id=att.attachment_id,
+                          project_id=job.project_id, document_folder_id=job.folder_id,
+                          filename=att.filename, document_id=doc_id, reason=f"{status}: {err}")
+        log.error("%s %s (%s): %s", status, att.attachment_id, att.filename, err)
+        return status
+
+    if att.size is not None and att.size != size:
+        return fail(UPLOAD_FAILED, f"local size {size} != JSON bytes {att.size}")
+
+    try:
+        handle, sha = with_retry(cfg, attempts, lambda: client.upload(path, att.filename))
+    except WFError as e:
+        return fail(UPLOAD_FAILED, e)
+    if att.sha256 and att.sha256 != sha:
+        return fail(UPLOAD_FAILED, "local sha256 differs from JSON sha256; document not created", sha)
+
+    try:
+        doc_id = with_retry(cfg, attempts, lambda: client.create_document(
+            att.filename, handle, job.project_id, job.folder_id))
+    except WFError as e:
+        return fail(DOC_CREATE_FAILED, e, sha)
+
+    try:
+        remote = with_retry(cfg, attempts, lambda: client.document_size(doc_id))
+    except WFError as e:
+        return fail(UPLOAD_FAILED, f"read-back failed: {e}", sha, doc_id, to_manual=True)
+    if remote != size:
+        return fail(UPLOAD_FAILED, f"size mismatch: Workfront {remote} vs local {size}",
+                    sha, doc_id, to_manual=True)
+
+    results.append(**base, local_sha256=sha, document_id=doc_id, status=UPLOADED, error="")
+    log.info("UPLOADED %s -> doc %s", att.attachment_id, doc_id)
+    return UPLOADED
+
+
+def dry_run(cfg: Config, rows, index, done) -> int:
+    tot_att = tot_present = tot_bytes = 0
+    blanks, missing, no_rec = [], [], []
+    for n, (rid, pid, fid) in enumerate(rows, 2):
+        if not pid or not fid:
+            blanks.append((n, rid, pid, fid))
+        atts = index.get(rid)
+        if atts is None:
+            no_rec.append(rid)
+            print(f"row {n}: {rid}: record NOT FOUND")
+            continue
+        present = b = 0
+        for a in atts:
+            p = local_path(cfg, a)
+            if p:
+                present += 1
+                b += p.stat().st_size
+            else:
+                missing.append((rid, a.attachment_id, a.filename))
+        tot_att += len(atts); tot_present += present; tot_bytes += b
+        print(f"row {n}: {rid}: found, {len(atts)} attachment(s), {present} present locally, "
+              f"{b:,} bytes, {sum(a.attachment_id in done for a in atts)} already UPLOADED")
+    print(f"\nCSV rows: {len(rows)}  records not found: {len(no_rec)}")
+    print(f"Attachments: {tot_att}  present locally: {tot_present}  total bytes: {tot_bytes:,} "
+          f"({tot_bytes / 1024**3:.2f} GiB)")
+    print(f"Rows with blank project/folder ID: {len(blanks)}")
+    for n, rid, pid, fid in blanks:
+        print(f"  row {n}: {rid} project_id={pid!r} folder_id={fid!r}")
+    print(f"Attachments with no local file: {len(missing)}")
+    for rid, aid, fn in missing:
+        print(f"  {rid} {aid} {fn}")
+    return 1 if (blanks or missing or no_rec) else 0
+
+
+def run(cfg: Config) -> int:
+    index = load_index(cfg.json_path)
+    rows = load_mapping(cfg.mapping_path)
+    done = load_done(cfg.results_path)
+    log.info("%d mapping row(s), %d record(s) in JSON, %d already UPLOADED",
+             len(rows), len(index), len(done))
+    if cfg.dry_run:
+        return dry_run(cfg, rows, index, done)
+
+    results = ResultsLog(cfg.results_path, RESULT_FIELDS)
+    manual = ResultsLog(cfg.manual_path, MANUAL_FIELDS)
+    client = WorkfrontClient(cfg)
+    jobs: list[tuple[Job, Path]] = []
+    seen: set[str] = set()
+    counts: dict[str, int] = {}
+
+    def tally(s):
+        counts[s] = counts.get(s, 0) + 1
+
+    for rid, pid, fid in rows:
+        atts = index.get(rid)
+        if atts is None:
+            results.append(airtable_record_id=rid, project_id=pid, document_folder_id=fid,
+                           status=NO_RECORD, error="record_id not in JSON")
+            tally(NO_RECORD)
+            continue
+        for a in atts:
+            base = dict(airtable_record_id=rid, attachment_id=a.attachment_id, project_id=pid,
+                        document_folder_id=fid, filename=a.filename)
+            if a.attachment_id in done or a.attachment_id in seen:
+                if a.attachment_id in done:
+                    results.append(**base, status=SKIPPED_DONE)
+                    tally(SKIPPED_DONE)
+                continue
+            seen.add(a.attachment_id)
+            if not pid or not fid:
+                results.append(**base, status=DOC_CREATE_FAILED, error="blank project_id or folder_id")
+                tally(DOC_CREATE_FAILED)
+                continue
+            p = local_path(cfg, a)
+            if p is None:
+                results.append(**base, status=FILE_MISSING, error="no local file for attachment ID")
+                tally(FILE_MISSING)
+                continue
+            jobs.append((Job(a, pid, fid), p))
+
+    def work(item):
+        job, p = item
+        try:
+            return process(cfg, client, results, manual, job, p)
+        except Exception as e:  # one bad file never stops the batch
+            log.exception("unexpected error on %s", job.att.attachment_id)
+            results.append(airtable_record_id=job.att.record_id, attachment_id=job.att.attachment_id,
+                           project_id=job.project_id, document_folder_id=job.folder_id,
+                           filename=job.att.filename, status=UPLOAD_FAILED,
+                           error=scrub(f"{type(e).__name__}: {e}", cfg.api_key))
+            return UPLOAD_FAILED
+
+    with ThreadPoolExecutor(max_workers=max(1, cfg.concurrency)) as ex:
+        for s in ex.map(work, jobs):
+            tally(s)
+    results.close(); manual.close()
+    print("Summary:", ", ".join(f"{k}={v}" for k, v in sorted(counts.items())) or "nothing to do")
+    return 0 if not {UPLOAD_FAILED, DOC_CREATE_FAILED, MANUAL_UPLOAD} & counts.keys() else 1
+
+
+def parse_args(argv=None) -> Config:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--host", default=os.environ.get("WF_HOST"), help="e.g. https://acme.my.workfront.com")
+    p.add_argument("--api-version", default=os.environ.get("WF_API_VERSION", "15.0"))
+    p.add_argument("--json", required=True, type=Path, help="Airtable extract JSON")
+    p.add_argument("--mapping", required=True, type=Path, help="record_id,project_id,folder_id CSV")
+    p.add_argument("--attachments-dir", required=True, type=Path)
+    p.add_argument("--results", required=True, type=Path, help="results/idempotency CSV (appended)")
+    p.add_argument("--manual-list", type=Path, help="default: <results>.manual.csv")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--concurrency", type=int, default=1, choices=range(1, 6), metavar="1-5")
+    p.add_argument("--max-attempts", type=int, default=3)
+    p.add_argument("--large-gb", type=float, default=1.0,
+                   help="files this big or bigger get 2 attempts, then MANUAL_UPLOAD")
+    a = p.parse_args(argv)
+    key = os.environ.get("WF_API_KEY", "")  # env only: never on the command line
+    if not a.dry_run and (not a.host or not key):
+        p.error("--host (or WF_HOST) and the WF_API_KEY environment variable are required")
+    return Config(
+        host=a.host or "", api_version=a.api_version, api_key=key, json_path=a.json,
+        mapping_path=a.mapping, attachments_dir=a.attachments_dir, results_path=a.results,
+        manual_path=a.manual_list or a.results.with_suffix(".manual.csv"), dry_run=a.dry_run,
+        concurrency=a.concurrency, max_attempts=a.max_attempts,
+        large_bytes=int(a.large_gb * 1024**3))
+
+
+def main(argv=None) -> int:
+    cfg = parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    for h in logging.getLogger().handlers:
+        h.addFilter(RedactFilter(cfg.api_key))
+    logging.getLogger("urllib3").setLevel(logging.WARNING)
+    return run(cfg)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
